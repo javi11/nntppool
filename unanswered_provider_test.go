@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -335,5 +337,130 @@ func TestCallerDeadlineDuringConfirmationStaysADeadline(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// stallingBodyFactory answers STAT with 223 at once but never answers BODY:
+// a provider that claims the article and then stalls serving it. bodyCalls
+// counts the BODY commands it received.
+func stallingBodyFactory(bodyCalls *atomic.Int32) ConnFactory {
+	return func(ctx context.Context) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer func() { _ = server.Close() }()
+			_, _ = server.Write([]byte("200 server ready\r\n"))
+			buf := make([]byte, 4096)
+			for {
+				n, err := server.Read(buf)
+				if err != nil {
+					return
+				}
+				cmd := string(buf[:n])
+				switch {
+				case strings.HasPrefix(cmd, "DATE"):
+					_, _ = server.Write([]byte("111 20240315120000\r\n"))
+				case strings.HasPrefix(cmd, "STAT"):
+					_, _ = server.Write([]byte("223 0 <test@host> article exists\r\n"))
+				case strings.HasPrefix(cmd, "BODY"):
+					bodyCalls.Add(1)
+				}
+			}
+		}()
+		return client, nil
+	}
+}
+
+// After a 430, two providers answer the failover STAT with 223. The faster
+// one stalls on BODY; the slower one serves it at once. The request must move
+// on to the second holder at its base window, well inside a caller deadline
+// shorter than the widened confirmation window, and never ask the stalled
+// provider for BODY again.
+func TestStalledHolderFailsOverToNextStatHolder(t *testing.T) {
+	var mu sync.Mutex
+	var p1Cmds []string
+	var stalledBody, servingBody atomic.Int32
+	c, err := NewClient(context.Background(), []Provider{
+		{Factory: makeStatProbeFactory(t, &mu, &p1Cmds, missingEverywhere), Connections: 1},
+		{Factory: stallingBodyFactory(&stalledBody), Connections: 1, AttemptTimeout: 200 * time.Millisecond},
+		{Factory: articleProviderFactory(50*time.Millisecond, &servingBody), Connections: 1, AttemptTimeout: 200 * time.Millisecond},
+	}, WithDispatchStrategy(DispatchFIFO))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	const deadline = 2 * time.Second
+	if deadline >= confirmWindow {
+		t.Fatalf("caller deadline %s must be shorter than the confirmation window %s", deadline, confirmWindow)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	resp := <-c.Send(ctx, SendReq{Payload: []byte("BODY <test@host>\r\n")})
+	if resp.StatusCode != 222 {
+		t.Fatalf("status = %d (err %v), BODY calls stalled=%d serving=%d; want 222 from the second STAT holder",
+			resp.StatusCode, resp.Err, stalledBody.Load(), servingBody.Load())
+	}
+	if n := servingBody.Load(); n != 1 {
+		t.Fatalf("BODY calls on the serving holder = %d, want 1", n)
+	}
+	if n := stalledBody.Load(); n != 1 {
+		t.Fatalf("BODY calls on the stalled holder = %d, want 1: it must not be asked again", n)
+	}
+}
+
+// unreachableFactory never completes a dial, so the provider's one connection
+// slot never takes a request and its queue fills: a provider that cannot
+// accept dispatch at all.
+func unreachableFactory(ctx context.Context) (net.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A provider that cannot accept dispatch fails each widened confirmation in
+// the dispatch phase. That is as fruitless as a response-phase expiry: the
+// breaker must open, the next confirmation must use the base window, and the
+// verdict must stay unconfirmed while the provider has said nothing.
+func TestWidenedDispatchTimeoutTripsConfirmationBreaker(t *testing.T) {
+	shortConfirmWindow(t, 400*time.Millisecond)
+	var mu sync.Mutex
+	var p1Cmds []string
+	c, err := NewClient(context.Background(), []Provider{
+		{Factory: makeStatProbeFactory(t, &mu, &p1Cmds, missingEverywhere), Connections: 1},
+		{Factory: unreachableFactory, Connections: 1, SkipPing: true, AttemptTimeout: 30 * time.Millisecond},
+	}, WithDispatchStrategy(DispatchFIFO))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	stuck := (*c.mainGroups.Load())[1]
+
+	send := func() (Response, time.Duration) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		start := time.Now()
+		resp := <-c.Send(ctx, SendReq{Payload: []byte("BODY <test@host>\r\n")})
+		return resp, time.Since(start)
+	}
+	// Fill the provider's queue so every later attempt expires in dispatch.
+	for i := 0; i < 4 && !stuck.escalationSuppressed(time.Now()); i++ {
+		resp, _ := send()
+		if !errors.Is(resp.Err, ErrArticleUnconfirmed) {
+			t.Fatalf("request %d: err = %v (status %d), want ErrArticleUnconfirmed", i, resp.Err, resp.StatusCode)
+		}
+		var at *AttemptTimeoutError
+		if i > 0 && (!errors.As(resp.Err, &at) || at.Phase != PhaseDispatch) {
+			t.Fatalf("request %d: err = %v, want a dispatch-phase attempt timeout", i, resp.Err)
+		}
+	}
+	if !stuck.escalationSuppressed(time.Now()) {
+		t.Fatalf("breaker still closed after repeated widened dispatch timeouts (fruitless = %d)",
+			stuck.stats.escFruitless.Load())
+	}
+	resp, elapsed := send()
+	if !errors.Is(resp.Err, ErrArticleUnconfirmed) {
+		t.Fatalf("err = %v (status %d), want ErrArticleUnconfirmed", resp.Err, resp.StatusCode)
+	}
+	if elapsed >= confirmWindow {
+		t.Fatalf("request with the breaker open took %s, want under the %s confirmation window", elapsed, confirmWindow)
 	}
 }

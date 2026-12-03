@@ -2835,9 +2835,9 @@ func (c *Client) stopErr(ctx context.Context) error {
 // quota, or have left the pool are not asked again.
 //
 // The re-ask is an escalation and is booked like one: an expiry on a widened
-// window counts toward the provider's breaker, and a definitive answer resets
-// it, so a provider that stays silent stops costing the wide window on every
-// request.
+// window, in the dispatch or the response phase, counts toward the provider's
+// breaker, and a definitive answer resets it, so a provider that stays silent
+// stops costing the wide window on every request.
 //
 // A 2xx (or any non-miss status) is delivered and delivered is true; a 430
 // joins miss. unresolved counts providers still without an answer from
@@ -2892,7 +2892,12 @@ func (c *Client) confirmUnanswered(
 				return false, 0, err
 			}
 			keepErr(lastErr, resp)
-			if _, expired := responseExpiry(resp.Err); expired && window > base {
+			// A widened window that ran out bought nothing, whether the
+			// provider never took the request (dispatch) or never answered it
+			// (response): either way the next confirmation would pay the wide
+			// window again for the same silence. Ordinary escalation still
+			// counts only response-phase expiry.
+			if window > base && attemptExpired(resp.Err) {
 				g.noteEscalationFruitless(time.Now())
 			}
 			pending = append(pending, g)
@@ -2948,7 +2953,8 @@ type probeResult struct {
 }
 
 // raceCandidates probes candidates in parallel with STAT on the priority lane,
-// then sends the real payload to the first provider that confirms 223.
+// then sends the real payload to the providers that confirmed 223, in the
+// order they answered, until one serves it.
 // All-miss latency is max-of-RTTs instead of sum-of-RTTs.
 //
 // Note: when all probes miss, respCh is NOT written; the caller must deliver
@@ -3031,9 +3037,10 @@ func (c *Client) raceCandidates(
 		}(g)
 	}
 
-	// Collect ALL probe results before acting on the winner, so that side
+	// Collect ALL probe results before acting on a holder, so that side
 	// effects like 502 provider removal are applied regardless of order.
-	var winner *providerGroup
+	// holders keeps every 223 responder in the order they answered.
+	var holders []*providerGroup
 	for range live {
 		pr := <-results
 		if pr.cancelled {
@@ -3064,9 +3071,7 @@ func (c *Client) raceCandidates(
 			}
 			c.nextIdx.Add(1)
 		case 223:
-			if winner == nil {
-				winner = g // first 223; keep collecting for 502s
-			}
+			holders = append(holders, g) // keep collecting for 502s
 		default:
 			lastErr = fmt.Errorf("%s: unexpected STAT probe status %d", g.name, pr.resp.StatusCode)
 		}
@@ -3076,48 +3081,54 @@ func (c *Client) raceCandidates(
 		return false, true, lastErr
 	}
 
-	if winner == nil {
-		return false, false, lastErr
-	}
-
-	// Send the real payload to the winner on the priority lane.
-	resp, ok, done := c.tryGroup(ctx, winner, payload, bodyWriter, onMeta, LanePriority)
-	if done {
-		return false, true, lastErr
-	}
-	if !ok {
-		keepErr(&lastErr, resp)
-		return false, false, lastErr
-	}
-	if resp.Err != nil {
-		// A committed attempt with a caller writer already streamed partial
-		// bytes; deliver the error rather than letting the caller re-stream
-		// into the same writer on another provider.
-		if bodyWriter != nil && attemptCommittedResp(resp) {
-			respCh <- resp
-			return true, false, nil
+	// Send the real payload to the holders on the priority lane, fastest
+	// STAT first. A holder whose BODY stalls or loses its connection before
+	// committing a byte hands over to the next one at its base window: another
+	// provider that just said 223 is a better bet than re-asking the stalled
+	// one at the widened confirmation window, which the caller's deadline may
+	// not even cover. Confirmation runs only once every holder is spent.
+	for _, g := range holders {
+		resp, ok, done := c.tryGroup(ctx, g, payload, bodyWriter, onMeta, LanePriority)
+		if done {
+			return false, true, lastErr
 		}
-		return false, false, resp.Err
-	}
-	if resp.StatusCode == 430 || resp.StatusCode == 423 {
-		// Rare: article expired between STAT and BODY.
-		miss.add(winner)
-		if winner.skipID != "" && *skipCount < len(skipHosts) {
-			skipHosts[*skipCount] = winner.skipID
-			*skipCount++
+		if !ok {
+			keepErr(&lastErr, resp)
+			continue
 		}
-		c.nextIdx.Add(1)
-		return false, false, lastErr
-	}
-	if resp.StatusCode == 502 {
-		_ = c.RemoveProvider(winner.name)
-		if winner.p.ReconnectDelay > 0 {
-			c.scheduleReconnect(winner)
+		if resp.Err != nil {
+			// A committed attempt with a caller writer already streamed partial
+			// bytes; deliver the error rather than letting the caller re-stream
+			// into the same writer on another provider.
+			if bodyWriter != nil && attemptCommittedResp(resp) {
+				respCh <- resp
+				return true, false, nil
+			}
+			lastErr = resp.Err
+			continue
 		}
-		return false, false, fmt.Errorf("%s: %w", winner.name, ErrServiceUnavailable)
+		switch resp.StatusCode {
+		case 430, 423:
+			// Rare: article expired between STAT and BODY.
+			miss.add(g)
+			if g.skipID != "" && *skipCount < len(skipHosts) {
+				skipHosts[*skipCount] = g.skipID
+				*skipCount++
+			}
+			c.nextIdx.Add(1)
+			continue
+		case 502:
+			_ = c.RemoveProvider(g.name)
+			if g.p.ReconnectDelay > 0 {
+				c.scheduleReconnect(g)
+			}
+			lastErr = fmt.Errorf("%s: %w", g.name, ErrServiceUnavailable)
+			continue
+		}
+		respCh <- resp
+		return true, false, lastErr
 	}
-	respCh <- resp
-	return true, false, lastErr
+	return false, false, lastErr
 }
 
 // minDeadline returns d, unless other is an earlier deadline (when hasOther),
@@ -3453,6 +3464,14 @@ func responseExpiry(err error) (*AttemptTimeoutError, bool) {
 		return at, true
 	}
 	return nil, false
+}
+
+// attemptExpired reports whether err is an attempt window running out in
+// either phase: the provider never took the request off its queue
+// (PhaseDispatch), or took it and sent no response byte (PhaseResponse).
+func attemptExpired(err error) bool {
+	var at *AttemptTimeoutError
+	return errors.As(err, &at)
 }
 
 // isTimeoutErr reports whether err is a transport-level timeout. Distinct from
