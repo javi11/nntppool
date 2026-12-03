@@ -32,6 +32,7 @@ type providerStats struct {
 	// time-to-first-byte, in nanoseconds. 0 = no sample yet. Seeded from the
 	// startup ping RTT. Drives the adaptive per-attempt timeout.
 	ttfbEWMA atomic.Int64
+	lateTTFB atomic.Int64 // observed late replies size the extra response window
 
 	// speedEWMA is the EWMA of observed body throughput in bytes/sec, stored as
 	// math.Float64bits. 0 = no sample yet. Drives speed-aware dispatch weights.
@@ -68,12 +69,18 @@ type providerStats struct {
 // measured payload-write → first-response-byte duration; non-positive samples
 // (and absent stats) are ignored as "not measured".
 func recordTTFB(stats *providerStats, sample time.Duration) {
-	if stats == nil || sample <= 0 {
+	if stats != nil {
+		updateTTFB(&stats.ttfbEWMA, sample)
+	}
+}
+
+func updateTTFB(estimate *atomic.Int64, sample time.Duration) {
+	if sample <= 0 {
 		return
 	}
 	s := int64(sample)
 	for {
-		old := stats.ttfbEWMA.Load()
+		old := estimate.Load()
 		var next int64
 		if old == 0 {
 			next = s
@@ -82,7 +89,7 @@ func recordTTFB(stats *providerStats, sample time.Duration) {
 			// (which would freeze the EWMA on very low-latency links).
 			next = old + int64(math.Round(float64(s-old)*ewmaAlphaNum/ewmaAlphaDen))
 		}
-		if stats.ttfbEWMA.CompareAndSwap(old, next) {
+		if estimate.CompareAndSwap(old, next) {
 			return
 		}
 	}

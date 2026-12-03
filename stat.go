@@ -206,7 +206,7 @@ func (c *Client) statOne(ctx context.Context, messageID string, target *provider
 // resilient single-group send (with fresh-connection retry on connection death)
 // that the failover path uses per provider. No cross-provider failover.
 func (c *Client) statViaGroup(ctx context.Context, g *providerGroup, payload []byte, ln Lane) Response {
-	resp, ok, cancelled := c.tryGroupResilient(ctx, g, payload, nil, nil, ln, 0)
+	resp, ok, cancelled := c.tryGroupResilient(ctx, g, payload, nil, nil, ln, 0, nil)
 	switch {
 	case cancelled:
 		err := ctx.Err()

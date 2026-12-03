@@ -1026,12 +1026,11 @@ if errors.As(err, &at) {
 }
 ```
 
-`Phase == "response"` is the slow-spool signature: aged articles can take
-several seconds to answer 430 on an otherwise healthy provider. The pool
-already reacts on its own — after a pass in which every provider expired this
-way, the expired providers are retried once with a wider window (bounded by a
-single shared wall-clock budget) — so this error means even the widened window
-went unanswered.
+A response timeout can happen on a healthy provider. For example, an aged
+article can take several seconds to return 430. With adaptive timeouts, the
+pool can keep an already-sent lookup alive for a bounded time while trying
+other providers. If the pool had to abandon the original lookup, it can still
+retry with a wider window when the escalation policy allows it.
 
 ---
 

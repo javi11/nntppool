@@ -45,6 +45,7 @@ type NNTPResponse struct {
 	hasEmptyline bool // for article requests has the empty line separating headers and body been seen
 	presized     bool // output buffer has already been grown to the announced part size
 	onMeta       func(YEncMeta)
+	onFirstByte  func()
 }
 
 const nntpBody = 222
@@ -59,6 +60,10 @@ const maxPresize = 64 << 20
 // Feed consumes raw NNTP protocol bytes from buf, writing any decoded payload bytes to out.
 // It returns (bytesConsumedFromBuf, done, error).
 func (r *NNTPResponse) Feed(buf []byte, out io.Writer) (consumed int, done bool, err error) {
+	if len(buf) > 0 && r.onFirstByte != nil {
+		r.onFirstByte()
+		r.onFirstByte = nil
+	}
 	if out == nil {
 		out = io.Discard
 	}
@@ -324,7 +329,7 @@ func (r *NNTPResponse) presizeOutput(out io.Writer) {
 	// readerLoop hands the destination over wrapped so it can be swapped for
 	// io.Discard mid-response; unwrap before looking for the buffer.
 	if wr, ok := out.(*writerRef); ok {
-		out = wr.w
+		out = wr.output()
 	}
 	if bb, ok := out.(*bytes.Buffer); ok {
 		bb.Grow(int(size))
