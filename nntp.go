@@ -122,14 +122,14 @@ const (
 )
 
 // Attempt lifecycle states, coordinating the race between tryGroup's attempt
-// timer and the reader observing the first response byte. The CAS handshake
-// guarantees exactly one of them "wins": if the reader commits first the
-// attempt is never abandoned mid-stream; if the timer fires first the attempt
-// fails over and the reader drops the (cancelled) request.
+// timer and the reader observing the first response byte. The dispatcher can
+// keep an adaptive attempt eligible to reply after it starts failover. Once
+// the reader commits, body progress is governed by the stall deadline.
 const (
 	attemptPending   int32 = iota // no response byte seen yet
 	attemptCommitted              // reader saw the first response byte
 	attemptAbandoned              // tryGroup timed out before any byte arrived
+	attemptLate                   // failover started; the reply is still wanted
 )
 
 type greetingError struct {
@@ -202,10 +202,14 @@ type Request struct {
 	// attemptDeadline as-is.
 	attemptWindow time.Duration
 
-	// attemptState is one of attemptPending/attemptCommitted/attemptAbandoned.
-	// The reader CASes pending→committed on the first response byte; tryGroup's
-	// timer CASes pending→abandoned on expiry. Zero value is attemptPending.
+	// The first byte commits the attempt. The dispatcher can either abandon
+	// it or allow a late reply when the soft window expires.
 	attemptState atomic.Int32
+
+	lateDeadline time.Time // published before entering attemptLate
+	softDecision chan struct{}
+	softExpired  chan time.Time // background sends the read start here at soft expiry
+	replyOwner   *atomic.Pointer[Request]
 
 	// sentAt is the Unix-nanosecond timestamp at which the payload was handed
 	// to the connection, used to measure time-to-first-byte. 0 = unset (the
@@ -1189,7 +1193,18 @@ type writerRef struct {
 	claim func() bool
 }
 
-func (wr *writerRef) Write(p []byte) (int, error) {
+func (req *Request) commitAttempt() bool {
+	return req.attemptState.CompareAndSwap(attemptPending, attemptCommitted) ||
+		req.attemptState.CompareAndSwap(attemptLate, attemptCommitted) ||
+		req.attemptState.Load() == attemptCommitted
+}
+
+func (req *Request) claimReply() bool {
+	return req.Ctx.Err() == nil && req.commitAttempt() &&
+		(req.replyOwner == nil || req.replyOwner.CompareAndSwap(nil, req) || req.replyOwner.Load() == req)
+}
+
+func (wr *writerRef) output() io.Writer {
 	if wr.claim != nil {
 		owned := wr.claim()
 		wr.claim = nil
@@ -1197,7 +1212,11 @@ func (wr *writerRef) Write(p []byte) (int, error) {
 			wr.w = io.Discard
 		}
 	}
-	return wr.w.Write(p)
+	return wr.w
+}
+
+func (wr *writerRef) Write(p []byte) (int, error) {
+	return wr.output().Write(p)
 }
 
 func (c *NNTPConnection) Run() {
@@ -1708,8 +1727,17 @@ func (c *NNTPConnection) readerLoop() {
 		resp := Response{
 			Request: req,
 		}
-		decoder := NNTPResponse{
-			onMeta: req.OnMeta,
+		var firstByteAt time.Time
+		decoder := NNTPResponse{onFirstByte: func() {
+			firstByteAt = time.Now()
+			req.commitAttempt()
+		}}
+		if req.OnMeta != nil {
+			decoder.onMeta = func(meta YEncMeta) {
+				if req.claimReply() {
+					req.OnMeta(meta)
+				}
+			}
 		}
 
 		// If the request is cancelled after send, we must still drain its response off the wire,
@@ -1741,10 +1769,7 @@ func (c *NNTPConnection) readerLoop() {
 		// it: either the timer won and nothing of this attempt reaches the
 		// writer, or this attempt won and the timer keeps waiting for it.
 		if deliver && req.BodyWriter != nil {
-			outRef.claim = func() bool {
-				return req.attemptState.CompareAndSwap(attemptPending, attemptCommitted) ||
-					req.attemptState.Load() == attemptCommitted
-			}
+			outRef.claim = req.claimReply
 		}
 
 		// Progress-aware deadline: before the first response byte we honor the
@@ -1764,12 +1789,14 @@ func (c *NNTPConnection) readerLoop() {
 		stall := c.stallTimeout
 		lastBytes := 0
 		var stallDeadline time.Time
-		var firstByteAt time.Time
 		respStart := time.Now()
 		abandoned := func() bool {
 			return req.attemptState.Load() == attemptAbandoned || req.Ctx.Err() != nil
 		}
 		ttfbBound := func() (time.Time, bool) {
+			if req.attemptState.Load() == attemptLate {
+				return req.lateDeadline, true
+			}
 			if req.attemptWindow > 0 {
 				return respStart.Add(req.attemptWindow), true
 			}
@@ -1781,13 +1808,10 @@ func (c *NNTPConnection) readerLoop() {
 		abortDrain := false
 		drain := func() error {
 			return c.rb.feedUntilDone(c.conn, &decoder, outRef, func(wireBytes int) (time.Time, bool) {
-				if deliver {
-					select {
-					case <-req.Ctx.Done():
-						deliver = false
-						outRef.w = io.Discard
-					default:
-					}
+				if deliver && (abandoned() || req.replyOwner != nil &&
+					req.replyOwner.Load() != nil && req.replyOwner.Load() != req) {
+					deliver = false
+					outRef.w = io.Discard
 				}
 				// Nobody wants this body any more. Draining keeps the
 				// connection in sync, but past a point a reconnect is far
@@ -1800,10 +1824,6 @@ func (c *NNTPConnection) readerLoop() {
 				}
 				if wireBytes > lastBytes {
 					lastBytes = wireBytes
-					if firstByteAt.IsZero() {
-						firstByteAt = time.Now()
-					}
-					req.attemptState.CompareAndSwap(attemptPending, attemptCommitted)
 					if stall > 0 {
 						if dl := time.Now().Add(stall); dl.Sub(stallDeadline) >= stallDeadlineQuantum {
 							stallDeadline = dl
@@ -1838,6 +1858,21 @@ func (c *NNTPConnection) readerLoop() {
 			})
 		}
 		err := drain()
+		// Resume the same read if the dispatcher retained it. Background
+		// requests start their soft clock here, after the queue wait.
+		if err != nil && isTimeoutErr(err) && firstByteAt.IsZero() && req.softDecision != nil {
+			if req.softExpired != nil && !time.Now().Before(respStart.Add(req.attemptWindow)) {
+				req.softExpired <- respStart
+			}
+			select {
+			case <-req.softDecision:
+			case <-req.Ctx.Done():
+			case <-c.ctx.Done():
+			}
+			if req.attemptState.Load() == attemptLate && time.Now().Before(req.lateDeadline) {
+				err = drain()
+			}
+		}
 		if abortDrain {
 			// Surface as connection death so the teardown below runs and
 			// pending neighbours are retried through the usual path.
@@ -1916,6 +1951,22 @@ func (c *NNTPConnection) readerLoop() {
 					c.stats.quotaExceeded.Store(true)
 				}
 			}
+			validStatus := decoder.StatusCode >= 200 && decoder.StatusCode < 300 ||
+				decoder.StatusCode == 430 || decoder.StatusCode == 423
+			if err == nil && validStatus && !firstByteAt.IsZero() {
+				if sentAt := req.sentAt.Load(); sentAt != 0 {
+					sample := firstByteAt.Sub(time.Unix(0, sentAt))
+					softDeadline := req.attemptDeadline
+					if softDeadline.IsZero() {
+						softDeadline = respStart.Add(req.attemptWindow)
+					}
+					if req.attemptWindow > 0 && firstByteAt.After(softDeadline) {
+						updateTTFB(&c.stats.lateTTFB, sample)
+					} else {
+						recordTTFB(c.stats, sample)
+					}
+				}
+			}
 			if resp.Err != nil {
 				c.stats.Errors.Add(1)
 			} else if decoder.StatusCode == 430 || decoder.StatusCode == 423 {
@@ -1923,22 +1974,14 @@ func (c *NNTPConnection) readerLoop() {
 			} else if decoder.StatusCode < 100 || decoder.StatusCode >= 400 {
 				c.stats.Errors.Add(1)
 			} else {
-				// Successful transfer: feed the TTFB and throughput EWMAs that
-				// drive the adaptive attempt timeout and speed-aware dispatch.
-				// firstByteAt is unset when the whole response arrived in a
-				// single read; fall back to the read start. recordTTFB/Speed
-				// ignore non-positive and sub-floor samples respectively.
-				fb := firstByteAt
-				if fb.IsZero() {
-					fb = respStart
-				}
-				if sentAt := req.sentAt.Load(); sentAt != 0 {
-					recordTTFB(c.stats, fb.Sub(time.Unix(0, sentAt)))
-				}
-				recordSpeed(c.stats, n, time.Since(fb))
+				recordSpeed(c.stats, n, time.Since(firstByteAt))
 			}
 		}
 
+		if resp.Err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+			req.replyOwner != nil && !req.claimReply() {
+			resp.Err = errReplySuperseded
+		}
 		if deliver {
 			// Best effort: don't block forever if the receiver abandoned the channel.
 			select {
@@ -2094,7 +2137,9 @@ type Provider struct {
 	// AttemptTimeout bounds dispatch plus time-to-first-response-byte for each
 	// attempt against this provider (it does NOT bound the body transfer, which
 	// is governed by StallTimeout). 0 selects an adaptive value derived from the
-	// provider's measured RTT, clamped to [2s, 10s]. Set explicitly to override.
+	// provider's measured RTT, clamped to [2s, 10s]. An adaptive article
+	// lookup can continue under a bounded response deadline during failover.
+	// Set explicitly to override adaptive timing.
 	AttemptTimeout time.Duration
 
 	// StallTimeout is the rolling progress deadline for a body transfer: once
@@ -2185,6 +2230,7 @@ type providerGroup struct {
 	// stats so that NNTPConnection can update them via its *providerStats pointer.
 	quotaPeriod  time.Duration // 0 = no auto-reset
 	quotaResetAt atomic.Int64  // Unix nanoseconds of next reset; 0 = never
+	lateInflight atomic.Int32
 }
 
 // attemptTimeout returns the per-attempt timeout (dispatch + time-to-first-byte
@@ -2855,6 +2901,7 @@ func (c *Client) confirmUnanswered(
 	ln Lane,
 	respCh chan<- Response,
 	lastErr *error,
+	late *lateReplies,
 ) (delivered bool, unresolved int, stop error) {
 	live := make(map[*providerGroup]bool)
 	for _, gs := range []*[]*providerGroup{c.mainGroups.Load(), c.backupGroups.Load()} {
@@ -2876,12 +2923,16 @@ func (c *Client) confirmUnanswered(
 		if miss.covers(g) || g.isQuotaExceeded() {
 			continue
 		}
+		if late != nil && late.timedOut[g] {
+			pending = append(pending, g)
+			continue
+		}
 		base := g.attemptTimeout()
 		window := max(confirmWindow, base)
 		if g.escalationSuppressed(now) {
 			window = base
 		}
-		resp, ok, done := c.tryGroupResilient(ctx, g, payload, bodyWriter, onMeta, ln.escalated(true), window)
+		resp, ok, done := c.tryGroupResilient(ctx, g, payload, bodyWriter, onMeta, ln.escalated(true), window, nil)
 		if done {
 			return false, 0, c.stopErr(ctx)
 		}
@@ -2905,7 +2956,7 @@ func (c *Client) confirmUnanswered(
 		}
 		g.resetEscalationBreaker()
 		if resp.Err != nil {
-			if bodyWriter != nil && attemptCommittedResp(resp) {
+			if (bodyWriter != nil || onMeta != nil) && attemptCommittedResp(resp) {
 				respCh <- resp
 				return true, 0, nil
 			}
@@ -2969,12 +3020,13 @@ func (c *Client) raceCandidates(
 	skipCount *int,
 	respCh chan<- Response,
 	miss *missSet,
+	late *lateReplies,
 ) (delivered, cancelled bool, lastErr error) {
 	// Filter to live candidates (skip same hosts and quota-exceeded).
 	live := make([]*providerGroup, 0, len(candidates))
 	seen := make(map[string]bool)
 	for _, g := range candidates {
-		if hostSkipped(g.skipID, skipHosts, *skipCount) {
+		if miss.covers(g) || hostSkipped(g.skipID, skipHosts, *skipCount) {
 			continue
 		}
 		if g.isQuotaExceeded() {
@@ -2997,7 +3049,7 @@ func (c *Client) raceCandidates(
 	// Single live candidate: skip the probe RTT and send the real payload directly.
 	if len(live) == 1 {
 		g := live[0]
-		resp, ok, done := c.tryGroup(ctx, g, payload, bodyWriter, onMeta, LanePriority)
+		resp, ok, done := c.tryGroupAttempt(ctx, g, payload, bodyWriter, onMeta, LanePriority, 0, late)
 		if done {
 			return false, true, lastErr
 		}
@@ -3006,6 +3058,10 @@ func (c *Client) raceCandidates(
 			return false, false, lastErr
 		}
 		if resp.Err != nil {
+			if (bodyWriter != nil || onMeta != nil) && attemptCommittedResp(resp) {
+				respCh <- resp
+				return true, false, nil
+			}
 			return false, false, resp.Err
 		}
 		if resp.StatusCode == 502 {
@@ -3088,7 +3144,7 @@ func (c *Client) raceCandidates(
 	// one at the widened confirmation window, which the caller's deadline may
 	// not even cover. Confirmation runs only once every holder is spent.
 	for _, g := range holders {
-		resp, ok, done := c.tryGroup(ctx, g, payload, bodyWriter, onMeta, LanePriority)
+		resp, ok, done := c.tryGroupAttempt(ctx, g, payload, bodyWriter, onMeta, LanePriority, 0, late)
 		if done {
 			return false, true, lastErr
 		}
@@ -3100,7 +3156,7 @@ func (c *Client) raceCandidates(
 			// A committed attempt with a caller writer already streamed partial
 			// bytes; deliver the error rather than letting the caller re-stream
 			// into the same writer on another provider.
-			if bodyWriter != nil && attemptCommittedResp(resp) {
+			if (bodyWriter != nil || onMeta != nil) && attemptCommittedResp(resp) {
 				respCh <- resp
 				return true, false, nil
 			}
@@ -3184,34 +3240,72 @@ func (c *Client) tryGroupTimeout(
 	ln Lane,
 	attemptTimeout time.Duration,
 ) (resp Response, ok bool, done bool) {
+	return c.tryGroupAttempt(ctx, g, payload, bodyWriter, onMeta, ln, attemptTimeout, nil)
+}
+
+func (c *Client) tryGroupAttempt(
+	ctx context.Context,
+	g *providerGroup,
+	payload []byte,
+	bodyWriter io.Writer,
+	onMeta func(YEncMeta),
+	ln Lane,
+	attemptTimeout time.Duration,
+	late *lateReplies,
+) (resp Response, ok bool, done bool) {
 	attemptTimeout = g.windowOr(attemptTimeout)
 	reqCtx, reqCancel := context.WithCancel(ctx)
-	defer reqCancel()
+	retained := false
+	defer func() {
+		if !retained {
+			reqCancel()
+		}
+	}()
 
 	innerCh := make(chan Response, 1)
+	now := time.Now()
 	req := &Request{
 		Ctx:             reqCtx,
 		Payload:         payload,
 		RespCh:          innerCh,
 		BodyWriter:      bodyWriter,
 		OnMeta:          onMeta,
-		attemptDeadline: time.Now().Add(attemptTimeout),
+		attemptDeadline: now.Add(attemptTimeout),
 		attemptWindow:   attemptTimeout,
 		providerName:    g.name,
 		lane:            ln,
 	}
+	if late != nil && (bodyWriter != nil || onMeta != nil) {
+		req.replyOwner = &late.owner
+	}
+	if ln == LaneBackground && late.eligible(g, now) {
+		req.softExpired = make(chan time.Time, 1)
+	} else if ln != LaneBackground {
+		req.lateDeadline = late.deadlineFor(g, attemptTimeout, now)
+	}
+	if !req.lateDeadline.IsZero() || req.softExpired != nil {
+		req.softDecision = make(chan struct{})
+	}
+	softDecision := req.softDecision
+	decide := func() {
+		if softDecision != nil {
+			close(softDecision)
+			softDecision = nil
+		}
+	}
+	defer decide()
 
 	// The attempt timer bounds dispatch plus time-to-first-byte. A background
 	// request is meant to wait — the lane holds it back for as long as
 	// foreground traffic keeps the gate closed — so queue time must not count
-	// against it: no client-side timer and no dispatch deadline. Once a
-	// connection starts draining its reply, the reader still applies
-	// attemptWindow from that moment, so a hung server is caught as usual.
+	// against it. Its timer notification comes from the reader, based on
+	// when it became the head of the pipeline.
 	timer := time.NewTimer(attemptTimeout)
 	defer timer.Stop()
 	var timerC <-chan time.Time
 	if ln == LaneBackground {
 		req.attemptDeadline = time.Time{}
+		timerC = req.softExpired
 	} else {
 		timerC = timer.C
 	}
@@ -3250,34 +3344,79 @@ func (c *Client) tryGroupTimeout(
 		select {
 		case hotCh <- req:
 		default:
-			select {
-			case <-c.ctx.Done():
-				return Response{}, false, true
-			case <-reqCtx.Done():
-				return Response{}, false, ctx.Err() != nil
-			case <-g.ctx.Done():
-				return Response{}, false, false
-			case <-timerC:
-				// Could not be dispatched within the attempt window: the provider
-				// is saturated. Fail over — with the reason preserved, so the
-				// terminal error names the saturation instead of arriving bare.
-				return Response{Err: &AttemptTimeoutError{Provider: g.name, Timeout: attemptTimeout, Phase: PhaseDispatch}}, false, false
-			case coldCh <- req:
+			for !dispatched {
+				select {
+				case <-c.ctx.Done():
+					return Response{}, false, true
+				case <-reqCtx.Done():
+					return Response{}, false, ctx.Err() != nil
+				case <-g.ctx.Done():
+					return Response{}, false, false
+				case <-timerC:
+					// Could not be dispatched within the attempt window: the provider
+					// is saturated. Fail over — with the reason preserved, so the
+					// terminal error names the saturation instead of arriving bare.
+					return Response{Err: &AttemptTimeoutError{Provider: g.name, Timeout: attemptTimeout, Phase: PhaseDispatch}}, false, false
+				case coldCh <- req:
+					dispatched = true
+				case reply, received := <-late.responseCh():
+					if late.collect(c, reply, received) {
+						return reply, true, false
+					}
+				case <-late.timeoutCh():
+					late.expire()
+				}
 			}
 		}
 	}
 
+	groupDone := g.ctx.Done()
 	for {
 		select {
 		case resp, ok = <-innerCh:
+			if c.stopErr(ctx) != nil {
+				return Response{}, false, true
+			}
+			if late.ownsReply() {
+				return late.wait(ctx, c)
+			}
+			// A provider-specific error must not end the read while an
+			// original lookup can still produce a definitive answer.
+			if late.responseCh() != nil && ok && resp.Err == nil &&
+				(resp.StatusCode < 200 || resp.StatusCode >= 300) &&
+				resp.StatusCode != 423 && resp.StatusCode != 430 && resp.StatusCode != 502 {
+				resp.Err = &Error{Code: resp.StatusCode, Message: resp.Status}
+			}
 			return resp, ok, false
+		case reply, received := <-late.responseCh():
+			if late.collect(c, reply, received) {
+				return reply, true, false
+			}
+		case <-late.timeoutCh():
+			late.expire()
 		case <-c.ctx.Done():
 			return Response{}, false, true
-		case <-g.ctx.Done():
+		case <-groupDone:
+			if req.replyOwner != nil && !req.attemptState.CompareAndSwap(attemptPending, attemptAbandoned) &&
+				req.attemptState.Load() == attemptCommitted {
+				// Removal closes the socket. Collect the committed
+				// stream's result before any other provider can proceed.
+				groupDone = nil
+				continue
+			}
 			return Response{}, false, false
 		case <-reqCtx.Done():
 			return Response{}, false, ctx.Err() != nil
-		case <-timerC:
+		case softAt := <-timerC:
+			if req.softExpired != nil {
+				now = softAt
+				req.lateDeadline = late.deadlineFor(g, attemptTimeout, now)
+			}
+			retained = late.retain(g, req, reqCancel, now)
+			if retained {
+				decide()
+				return Response{}, false, false
+			}
 			if req.attemptState.CompareAndSwap(attemptPending, attemptAbandoned) {
 				// No response byte arrived in time: hung or too-slow to start.
 				// Cancel so the reader drops the request, and fail over. The
@@ -3290,6 +3429,7 @@ func (c *Client) tryGroupTimeout(
 				// cancelled (true shutdown), not on a plain attempt timeout.
 				return Response{Err: &AttemptTimeoutError{Provider: g.name, Timeout: attemptTimeout, Phase: PhaseResponse}}, false, ctx.Err() != nil || c.ctx.Err() != nil
 			}
+			decide()
 			// Reader already committed (first byte arrived): the body is
 			// streaming. Do not fail over; keep waiting for it to finish. The
 			// timer has fired and will not fire again.
@@ -3326,6 +3466,9 @@ func hostSkipped(host string, skipHosts *[4]string, count int) bool {
 // had already started streaming bytes (the reader committed). Such an attempt
 // must not be retried or failed over when a caller-supplied writer is in use.
 func attemptCommittedResp(resp Response) bool {
+	if resp.Request != nil && resp.Request.replyOwner != nil {
+		return resp.Request.replyOwner.Load() == resp.Request
+	}
 	return resp.Request != nil && resp.Request.attemptState.Load() == attemptCommitted
 }
 
@@ -3405,6 +3548,7 @@ func (c *Client) tryGroupResilient(
 	onMeta func(YEncMeta),
 	ln Lane,
 	window time.Duration,
+	late *lateReplies,
 ) (resp Response, ok bool, cancelled bool) {
 	// window == 0 uses the provider's adaptive attempt window. A positive
 	// window is the escalation seam — see doSendWithRetry: a pass in which
@@ -3416,7 +3560,7 @@ func (c *Client) tryGroupResilient(
 	// untouched: within a pass a quiet provider still costs one base window.
 	timeout := g.windowOr(window)
 	for r := 0; ; r++ {
-		resp, ok, cancelled = c.tryGroupTimeout(ctx, g, payload, bodyWriter, onMeta, ln, timeout)
+		resp, ok, cancelled = c.tryGroupAttempt(ctx, g, payload, bodyWriter, onMeta, ln, timeout, late)
 		if cancelled {
 			return
 		}
@@ -3444,7 +3588,7 @@ func (c *Client) tryGroupResilient(
 		// retry: partial data was delivered and re-streaming would corrupt it.
 		// Buffered requests (bodyWriter == nil) keep their per-attempt buffer,
 		// so retrying them stays safe.
-		if bodyWriter != nil && attemptCommittedResp(resp) {
+		if (bodyWriter != nil || onMeta != nil) && attemptCommittedResp(resp) {
 			return
 		}
 		if r < maxConnDiedRetries && isConnectionDeathError(resp.Err) {
@@ -3531,6 +3675,11 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 	// article is covered by it (see confirmUnanswered); a provider that timed
 	// out or dropped its connection has not said anything about the article.
 	var miss missSet
+	var late *lateReplies
+	if isArticleRead(payload) {
+		late = &lateReplies{miss: &miss, lastMiss: &lastResp, hasMiss: &hasResp, lastErr: &lastErr}
+		defer late.cancelPending()
+	}
 
 	// Track providers that returned 430 so we can skip others sharing the same
 	// article availability — same host (different credentials won't help), or
@@ -3636,7 +3785,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 					continue
 				}
 			}
-			if hostSkipped(g.skipID, &skipHosts, skipCount) {
+			if miss.covers(g) || hostSkipped(g.skipID, &skipHosts, skipCount) {
 				continue
 			}
 			if g.isQuotaExceeded() {
@@ -3648,7 +3797,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 			if escalated {
 				attemptStart = time.Now()
 			}
-			resp, ok, cancelled := c.tryGroupResilient(ctx, g, payload, bodyWriter, onMeta, ln.escalated(post430), window)
+			resp, ok, cancelled := c.tryGroupResilient(ctx, g, payload, bodyWriter, onMeta, ln.escalated(post430), window, late)
 			if escalated {
 				budget -= time.Since(attemptStart)
 			}
@@ -3661,6 +3810,11 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 				return
 			}
 			if !ok {
+				if late != nil && late.pending != nil && late.pending.group == g && resp.Err == nil {
+					// This lookup is still live. The escalation pass may
+					// retry other expired providers but never this one.
+					continue
+				}
 				// Connection died or the attempt window expired — try the next
 				// provider, keeping the reason: an all-attempts-expired request
 				// used to surface as a BARE "all providers exhausted", which
@@ -3699,7 +3853,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 				// A committed attempt with a caller writer already streamed partial
 				// bytes; deliver the error rather than re-streaming into the same
 				// writer on another provider.
-				if bodyWriter != nil && attemptCommittedResp(resp) {
+				if (bodyWriter != nil || onMeta != nil) && attemptCommittedResp(resp) {
 					respCh <- resp
 					return
 				}
@@ -3732,7 +3886,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 				hasResp = true
 				post430 = true
 
-				if raceable {
+				if raceable && late.responseCh() == nil {
 					// Build remaining mains and race them in parallel via STAT.
 					rest := make([]*providerGroup, 0, n-attempt-1)
 					for a := attempt + 1; a < n; a++ {
@@ -3740,7 +3894,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 					}
 					delivered, cancelled, raceErr := c.raceCandidates(
 						ctx, rest, statPayload, payload, bodyWriter, onMeta,
-						&skipHosts, &skipCount, respCh, &miss,
+						&skipHosts, &skipCount, respCh, &miss, late,
 					)
 					if cancelled {
 						err := ctx.Err()
@@ -3773,7 +3927,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 		// window is already at maxAttemptTimeout there is nothing wider to
 		// ask, and re-running an identical pass would buy latency, not
 		// information.
-		if escalated || widest == 0 || sawOther {
+		if escalated || widest == 0 || sawOther || hasResp {
 			break
 		}
 		budget = min(escalationFactor*widest, maxAttemptTimeout)
@@ -3812,10 +3966,10 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 			backups = ordered
 		}
 	}
-	if raceable && post430 {
+	if raceable && post430 && late.responseCh() == nil {
 		delivered, cancelled, raceErr := c.raceCandidates(
 			ctx, backups, statPayload, payload, bodyWriter, onMeta,
-			&skipHosts, &skipCount, respCh, &miss,
+			&skipHosts, &skipCount, respCh, &miss, late,
 		)
 		if cancelled {
 			err := ctx.Err()
@@ -3834,14 +3988,14 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 	} else {
 		for i := range backups {
 			g := backups[i]
-			if hostSkipped(g.skipID, &skipHosts, skipCount) {
+			if miss.covers(g) || hostSkipped(g.skipID, &skipHosts, skipCount) {
 				continue
 			}
 			if g.isQuotaExceeded() {
 				lastErr = fmt.Errorf("%s: %w", g.name, ErrQuotaExceeded)
 				continue
 			}
-			resp, ok, cancelled := c.tryGroupResilient(ctx, g, payload, bodyWriter, onMeta, ln.escalated(post430), 0)
+			resp, ok, cancelled := c.tryGroupResilient(ctx, g, payload, bodyWriter, onMeta, ln.escalated(post430), 0, late)
 			if cancelled {
 				err := ctx.Err()
 				if err == nil {
@@ -3858,7 +4012,7 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 				// A committed attempt with a caller writer already streamed
 				// partial bytes; deliver the error rather than re-streaming into
 				// the same writer on another provider.
-				if bodyWriter != nil && attemptCommittedResp(resp) {
+				if (bodyWriter != nil || onMeta != nil) && attemptCommittedResp(resp) {
 					respCh <- resp
 					return
 				}
@@ -3891,12 +4045,20 @@ func (c *Client) doSendWithRetry(ctx context.Context, r SendReq, respCh chan Res
 		}
 	}
 
-	// 3. All providers exhausted — deliver the last 430, the last error, or a fallback.
+	// 3. Let an original on-wire lookup answer before confirming any misses.
+	if resp, ok, stopped := late.wait(ctx, c); ok {
+		respCh <- resp
+		return
+	} else if stopped {
+		respCh <- Response{Err: c.stopErr(ctx)}
+		return
+	}
+	// All providers exhausted — deliver the last 430, the last error, or a fallback.
 	if hasResp {
 		// A 430 is only the answer if no provider is left that never answered.
 		groups := append(append(make([]*providerGroup, 0, len(candidates)+len(backups)), candidates...), backups...)
 		delivered, unresolved, stop := c.confirmUnanswered(ctx, groups, &miss,
-			payload, bodyWriter, onMeta, ln, respCh, &lastErr)
+			payload, bodyWriter, onMeta, ln, respCh, &lastErr, late)
 		if stop != nil {
 			respCh <- Response{Err: stop}
 			return
